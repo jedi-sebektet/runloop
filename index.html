@@ -705,6 +705,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
   .item button { flex:0 0 auto; padding:8px 12px; }
   .empty { color:var(--muted); padding:16px 4px; }
   .leaflet-control-attribution { font-size:10px; }
+  .wp { width:22px; height:22px; border-radius:50%; background:#fff; border:4px solid #f97316; box-shadow:0 1px 4px #0006; }
+  .wp.start { border-color:#22c55e; }
 </style>
 </head>
 <body>
@@ -745,10 +747,14 @@ svg.leaflet-image-layer.leaflet-interactive path {
 'use strict';
 
 // ---------- config ----------
-const ROUTER = 'https://routing.openstreetmap.de/routed-foot/route/v1/foot/';
+const BROUTER = 'https://brouter.de/brouter';
+const BROUTER_PROFILE = 'hiking-mountain';           // prefers paths/quiet streets over main roads
+const OSRM = 'https://routing.openstreetmap.de/routed-foot/route/v1/foot/';
 const ELEV = 'https://api.open-meteo.com/v1/elevation';
 const STORE_KEY = 'runloop.routes.v1';
-const MAX_WAYPOINTS = 25;
+const MAX_WAYPOINTS = 12;
+const DETOUR_RATIO = 2.2;                             // routed / straight distance that counts as a detour
+const BIG_ROADS = /\bhighway=(trunk|primary|secondary|tertiary)(_link)?\b/;
 
 // ---------- geo helpers ----------
 const R = 6371000;
@@ -760,61 +766,52 @@ function hav(a, b) {
 }
 function lengthM(pts) { let d = 0; for (let i = 1; i < pts.length; i++) d += hav(pts[i-1], pts[i]); return d; }
 
-// pick waypoints roughly evenly spaced along the drawn line
-function sampleWaypoints(pts, maxN) {
-  if (pts.length <= 2) return pts.slice();
+// distance (m) from point p to segment a-b, local equirectangular projection
+function segDist(p, a, b) {
+  const k = Math.cos(rad(p[0])), X = q => [rad(q[1]) * k * R, rad(q[0]) * R];
+  const [px, py] = X(p), [ax, ay] = X(a), [bx, by] = X(b);
+  const dx = bx - ax, dy = by - ay, L = dx*dx + dy*dy;
+  let t = L ? ((px-ax)*dx + (py-ay)*dy) / L : 0; t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - ax - t*dx, py - ay - t*dy);
+}
+// Ramer–Douglas–Peucker in metres
+function rdp(pts, tol) {
+  if (pts.length < 3) return pts.slice();
+  let maxD = 0, idx = 0;
+  for (let i = 1; i < pts.length - 1; i++) { const d = segDist(pts[i], pts[0], pts[pts.length-1]); if (d > maxD) { maxD = d; idx = i; } }
+  if (maxD <= tol) return [pts[0], pts[pts.length-1]];
+  return rdp(pts.slice(0, idx+1), tol).slice(0, -1).concat(rdp(pts.slice(idx), tol));
+}
+// key points of a hand-drawn line: corners kept, wobble removed, spacing >= 200 m, at most maxN
+function keyPoints(pts, maxN) {
   const total = lengthM(pts);
-  const step = Math.max(150, total / (maxN - 1));
-  const out = [pts[0]];
-  let acc = 0;
-  for (let i = 1; i < pts.length; i++) {
-    acc += hav(pts[i-1], pts[i]);
-    if (acc >= step) { out.push(pts[i]); acc = 0; }
+  let tol = Math.max(30, total / 80), kp = rdp(pts, tol);
+  while (kp.length > maxN) { tol *= 1.4; kp = rdp(pts, tol); }
+  const out = [kp[0]];
+  for (let i = 1; i < kp.length - 1; i++) if (hav(out[out.length-1], kp[i]) >= 200) out.push(kp[i]);
+  out.push(kp[kp.length-1]);
+  // a loop needs at least 3 distinct corners: add evenly spaced points if RDP collapsed it
+  if (out.length < 4 && pts.length > 10) {
+    const step = Math.floor(pts.length / 4);
+    return [pts[0], pts[step], pts[2*step], pts[3*step], pts[pts.length-1]];
   }
-  const last = pts[pts.length - 1];
-  if (hav(out[out.length - 1], last) > 30) out.push(last);
-  while (out.length > maxN) out.splice(Math.floor(out.length / 2), 1);
   return out;
 }
 
-// remove short out-and-back spurs that appear when a waypoint snaps to a side street
-function removeSpurs(pts) {
-  let changed = true, p = pts.slice();
-  while (changed) {
-    changed = false;
-    for (let i = 1; i < p.length - 1; i++) {
-      // find j>i where we come back to (almost) the point before the spur
-      for (let j = i + 1; j < Math.min(p.length, i + 60); j++) {
-        if (hav(p[i-1], p[j]) < 8 && lengthM(p.slice(i-1, j+1)) < 400) {
-          p.splice(i, j - i); changed = true; break;
-        }
-      }
-      if (changed) break;
-    }
-  }
-  return p;
-}
-
 function ascentM(elev) {
-  let up = 0, ref = elev[0];
-  for (const e of elev) {           // 3 m hysteresis against noise
-    if (e > ref + 3) { up += e - ref; ref = e; }
-    else if (e < ref - 3) ref = e;
-  }
+  let up = 0, ref = null;
+  for (const e of elev) { if (e == null) continue; if (ref == null) { ref = e; continue; }
+    if (e > ref + 3) { up += e - ref; ref = e; } else if (e < ref - 3) ref = e; }
   return Math.round(up);
 }
 
 // ---------- GPX ----------
-function toGPX(name, pts, elev) {
+function toGPX(name, pts) {
   const esc = s => String(s).replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
-  const now = new Date().toISOString();
-  const trkpts = pts.map((p, i) => {
-    const e = elev && elev[i] != null ? `<ele>${elev[i].toFixed(1)}</ele>` : '';
-    return `<trkpt lat="${p[0].toFixed(6)}" lon="${p[1].toFixed(6)}">${e}</trkpt>`;
-  }).join('\n      ');
+  const trkpts = pts.map(p => `<trkpt lat="${p[0].toFixed(6)}" lon="${p[1].toFixed(6)}">${p[2] != null ? `<ele>${(+p[2]).toFixed(1)}</ele>` : ''}</trkpt>`).join('\n      ');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="RunLoop" xmlns="http://www.topografix.com/GPX/1/1">
-  <metadata><name>${esc(name)}</name><time>${now}</time></metadata>
+  <metadata><name>${esc(name)}</name><time>${new Date().toISOString()}</time></metadata>
   <trk><name>${esc(name)}</name><type>running</type>
     <trkseg>
       ${trkpts}
@@ -827,17 +824,43 @@ function toGPX(name, pts, elev) {
 function loadAll() { try { return JSON.parse(localStorage.getItem(STORE_KEY)) || []; } catch { return []; } }
 function saveAll(a) { try { localStorage.setItem(STORE_KEY, JSON.stringify(a)); return true; } catch { return false; } }
 
+// ---------- routing of one segment: BRouter → OSRM → straight line ----------
+async function fetchJSON(url, ms) {
+  const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), ms || 15000);
+  try { const r = await fetch(url, { signal: ctrl.signal }); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
+  finally { clearTimeout(t); }
+}
+async function routeBRouter(a, b) {
+  const url = `${BROUTER}?lonlats=${a[1].toFixed(6)},${a[0].toFixed(6)}|${b[1].toFixed(6)},${b[0].toFixed(6)}&profile=${BROUTER_PROFILE}&alternativeidx=0&format=geojson`;
+  const j = await fetchJSON(url);
+  const f = j.features && j.features[0]; if (!f) throw new Error('no route');
+  const coords = f.geometry.coordinates.map(c => [c[1], c[0], c[2] != null ? c[2] : null]);
+  let big = 0, steps = 0;
+  const msgs = f.properties.messages || [];
+  for (let i = 1; i < msgs.length; i++) {                 // [lon, lat, ele, dist, ..., WayTags, ...]
+    const dist = +msgs[i][3] || 0, tags = msgs[i][9] || '';
+    if (BIG_ROADS.test(tags)) big += dist;
+    if (/\bhighway=steps\b/.test(tags)) steps++;
+  }
+  return { coords, len: +f.properties['track-length'] || lengthM(coords), big, steps, src: 'brouter' };
+}
+async function routeOSRM(a, b) {
+  const j = await fetchJSON(`${OSRM}${a[1]},${a[0]};${b[1]},${b[0]}?overview=full&geometries=geojson`);
+  if (j.code !== 'Ok') throw new Error(j.code);
+  const coords = j.routes[0].geometry.coordinates.map(c => [c[1], c[0], null]);
+  return { coords, len: j.routes[0].distance, big: null, steps: null, src: 'osrm' };
+}
+async function routeSegment(a, b) {
+  try { return await routeBRouter(a, b); } catch {}
+  try { return await routeOSRM(a, b); } catch {}
+  return { coords: [[a[0], a[1], null], [b[0], b[1], null]], len: hav(a, b), big: null, steps: null, src: 'line' };
+}
+
 // ---------- map ----------
 const map = L.map('map', { zoomControl:false, attributionControl:true }).setView([52.2297, 21.0122], 14);
-// Tile providers with automatic fallback
-// OSM's own tile servers return a "403 Access blocked" picture (not an error) to pages
-// without a Referer, so they are not used. CARTO first, OpenTopoMap as backup.
 const TILE_SOURCES = [
-  // OSM serves tiles to web apps only with a valid Referer, i.e. from an https site (GitHub Pages).
-  // Opened from a file (file:// or content://) it returns "Access blocked" images.
   { url:'https://tile.openstreetmap.org/{z}/{x}/{y}.png', opt:{ maxZoom:19, attribution:'© OpenStreetMap' } },
-  { url:'https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png',
-    opt:{ maxZoom:19, subdomains:'abc', attribution:'© OpenStreetMap France' } },
+  { url:'https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png', opt:{ maxZoom:19, subdomains:'abc', attribution:'© OpenStreetMap France' } },
 ];
 let tileIdx = 0, tileErrors = 0, tileLoaded = false, tiles = null;
 function useTiles(i) {
@@ -845,27 +868,22 @@ function useTiles(i) {
   tileIdx = i; tileErrors = 0;
   tiles = L.tileLayer(TILE_SOURCES[i].url, TILE_SOURCES[i].opt).addTo(map);
   tiles.on('tileload', () => { tileLoaded = true; });
-  tiles.on('tileerror', () => {
-    tileErrors++;
-    if (!tileLoaded && tileErrors >= 3) {
-      if (tileIdx + 1 < TILE_SOURCES.length) useTiles(tileIdx + 1);
-      else hint('Карта не грузится: нет интернета или страница открыта не по https', 8000);
-    }
-  });
+  tiles.on('tileerror', () => { tileErrors++;
+    if (!tileLoaded && tileErrors >= 3 && tileIdx + 1 < TILE_SOURCES.length) useTiles(tileIdx + 1); });
 }
 useTiles(0);
-if (location.protocol !== 'https:') setTimeout(() => hint('Открыто из файла — карта и геолокация работают только по https (GitHub Pages)', 0), 0);
-setTimeout(() => { if (!tileLoaded) hint('Карта не грузится: открой страницу по https (GitHub Pages) в Chrome', 8000); }, 8000);
 map.attributionControl.setPrefix(false);
+if (location.protocol !== 'https:') setTimeout(() => hint('Открыто из файла — карта и геолокация работают только по https', 0), 0);
 
 const drawnLine = L.polyline([], { color:'#94a3b8', weight:4, dashArray:'6 8' }).addTo(map);
 const routeLine = L.polyline([], { color:'#f97316', weight:6, opacity:.95 }).addTo(map);
-const startDot = L.circleMarker([0,0], { radius:7, color:'#fff', weight:2, fillColor:'#22c55e', fillOpacity:1 });
+const bigLayer = L.layerGroup().addTo(map);             // segments along main roads, highlighted
+const wpLayer = L.layerGroup().addTo(map);
 let meDot = null;
 
 // ---------- state ----------
-let drawing = false, pointerDown = false, raw = [];
-let current = null; // { coords, km, ascent, elev, snapped }
+// current = { wps:[[lat,lon]...], loop:bool, segs:[{coords,len,big,steps,src}], name? }
+let drawing = false, pointerDown = false, raw = [], current = null, busy = 0;
 
 const $ = id => document.getElementById(id);
 const el = { km:$('km'), sub:$('sub'), draw:$('btnDraw'), save:$('btnSave'), share:$('btnShare'),
@@ -878,20 +896,133 @@ function hint(text, ms) {
 }
 function hideHint() { el.hint.classList.remove('show'); }
 
-function showStats(km, extra) { el.km.textContent = km.toFixed(2) + ' км'; el.sub.textContent = extra || ''; }
+function allCoords(c) {
+  const out = [];
+  c.segs.forEach((s, i) => { (i ? s.coords.slice(1) : s.coords).forEach(p => out.push(p)); });
+  return out;
+}
+function stats(c) {
+  const coords = allCoords(c);
+  const km = c.segs.reduce((a, s) => a + s.len, 0) / 1000;
+  const elev = coords.map(p => p[2]);
+  const ascent = elev.some(e => e != null) ? ascentM(elev) : (c.ascent != null ? c.ascent : null);
+  const big = c.segs.some(s => s.big == null) ? null : c.segs.reduce((a, s) => a + s.big, 0) / 1000;
+  const steps = c.segs.reduce((a, s) => a + (s.steps || 0), 0);
+  const lines = c.segs.filter(s => s.src === 'line').length;
+  return { coords, km, ascent, big, steps, lines };
+}
 
-function setCurrent(c) {
-  current = c;
-  routeLine.setLatLngs(c ? c.coords : []);
-  if (c && c.coords.length) startDot.setLatLng(c.coords[0]).addTo(map); else startDot.remove();
+function render() {
+  const c = current;
+  wpLayer.clearLayers(); bigLayer.clearLayers();
   el.save.disabled = el.share.disabled = !c;
-  if (c) {
-    const parts = [];
-    if (c.ascent != null) parts.push('↑ ' + c.ascent + ' м');
-    parts.push(c.snapped ? 'по дорожкам' : 'по нарисованной линии');
-    showStats(c.km, parts.join(' · '));
+  if (!c) { routeLine.setLatLngs([]); return; }
+  const st = stats(c);
+  routeLine.setLatLngs(st.coords.map(p => [p[0], p[1]]));
+  // highlight main-road stretches using per-segment BRouter coordinates is approximate; mark whole segments with >50% main road
+  c.segs.forEach(s => { if (s.big != null && s.len > 0 && s.big / s.len > 0.5)
+    L.polyline(s.coords.map(p => [p[0], p[1]]), { color:'#eab308', weight:6, opacity:.9 }).addTo(bigLayer); });
+  // draggable waypoints (for a loop the last point equals the first and is not shown)
+  const n = c.loop ? c.wps.length - 1 : c.wps.length;
+  for (let i = 0; i < n; i++) {
+    const m = L.marker(c.wps[i], { draggable:true, icon: L.divIcon({ className:'', html:`<div class="wp${i===0?' start':''}"></div>`, iconSize:[22,22], iconAnchor:[11,11] }) });
+    m.on('dragend', () => { const ll = m.getLatLng(); moveWaypoint(i, [ll.lat, ll.lng]); });
+    m.on('click', () => removeWaypoint(i));
+    m.addTo(wpLayer);
+  }
+  const parts = [];
+  if (st.ascent != null) parts.push('↑ ' + st.ascent + ' м');
+  if (st.big != null) parts.push(st.big >= 0.05 ? 'крупные дороги ' + st.big.toFixed(1) + ' км' : 'без крупных дорог');
+  if (st.steps) parts.push('лестниц: ' + st.steps);
+  if (st.lines) parts.push('⚠ ' + st.lines + ' уч. без дорог');
+  el.km.textContent = st.km.toFixed(2) + ' км';
+  el.sub.textContent = parts.join(' · ');
+}
+
+// ---------- routing pipeline ----------
+async function routeAll(c) {
+  c.segs = await Promise.all(c.wps.slice(0, -1).map((a, i) => routeSegment(a, c.wps[i+1])));
+}
+// drop waypoints that cause detours (routed way much longer than straight line)
+async function pruneDetours(c) {
+  for (let iter = 0; iter < 4; iter++) {
+    let worst = -1, worstR = DETOUR_RATIO;
+    c.segs.forEach((s, i) => { const d = hav(c.wps[i], c.wps[i+1]); if (d > 120 && s.src !== 'line') { const r = s.len / d; if (r > worstR) { worstR = r; worst = i; } } });
+    const minW = c.loop ? 4 : 2;
+    if (worst < 0 || c.wps.length <= minW) return;
+    // remove the inner endpoint of the bad segment
+    let k = worst + 1; if (k === c.wps.length - 1) k = worst; if (k === 0) return;
+    c.wps.splice(k, 1);
+    const [s1] = await Promise.all([routeSegment(c.wps[k-1], c.wps[k])]);
+    c.segs.splice(k - 1, 2, s1);
   }
 }
+
+async function buildFromDrawing(pts) {
+  const loop = el.loop.checked && pts.length > 10;
+  if (loop && hav(pts[0], pts[pts.length-1]) > 20) pts.push(pts[0]);
+  const wps = keyPoints(pts, MAX_WAYPOINTS);
+  if (loop) wps[wps.length-1] = wps[0];
+  const c = { wps, loop, segs: [] };
+  if (!el.snap.checked) {
+    c.segs = wps.slice(0, -1).map((a, i) => ({ coords:[[a[0],a[1],null],[wps[i+1][0],wps[i+1][1],null]], len:hav(a, wps[i+1]), big:null, steps:null, src:'line' }));
+    current = c; render(); return;
+  }
+  hint('Привязываю к дорожкам…'); busy++;
+  try { await routeAll(c); await pruneDetours(c); }
+  finally { busy--; hideHint(); }
+  drawnLine.setLatLngs(pts);
+  current = c; render();
+  hint('Точки можно двигать. Тап по точке — удалить, тап по линии — добавить', 4000);
+  fillElevationIfMissing(c);
+}
+
+async function fillElevationIfMissing(c) {
+  const coords = allCoords(c);
+  if (coords.some(p => p[2] != null)) return;
+  try {
+    const n = Math.min(100, coords.length), idx = [];
+    for (let i = 0; i < n; i++) idx.push(Math.round(i * (coords.length - 1) / Math.max(1, n - 1)));
+    const j = await fetchJSON(`${ELEV}?latitude=${idx.map(i => coords[i][0].toFixed(5)).join(',')}&longitude=${idx.map(i => coords[i][1].toFixed(5)).join(',')}`);
+    if (Array.isArray(j.elevation)) { c.ascent = ascentM(j.elevation); if (current === c) render(); }
+  } catch {}
+}
+
+async function rerouteAround(i) {   // re-route segments touching waypoint i
+  const c = current, jobs = [];
+  if (i > 0) jobs.push(routeSegment(c.wps[i-1], c.wps[i]).then(s => { c.segs[i-1] = s; }));
+  if (i < c.wps.length - 1) jobs.push(routeSegment(c.wps[i], c.wps[i+1]).then(s => { c.segs[i] = s; }));
+  busy++; hint('Пересчитываю…');
+  try { await Promise.all(jobs); } finally { busy--; hideHint(); }
+  render();
+}
+async function moveWaypoint(i, p) {
+  const c = current; if (!c) return;
+  c.wps[i] = p;
+  if (c.loop && i === 0) { c.wps[c.wps.length-1] = p; await rerouteAround(c.wps.length - 1); }
+  await rerouteAround(i);
+}
+async function removeWaypoint(i) {
+  const c = current; if (!c) return;
+  const minW = c.loop ? 4 : 2;
+  if (c.wps.length <= minW || i === 0) { hint(i === 0 ? 'Старт удалить нельзя — его можно перетащить' : 'Меньше точек нельзя', 2500); return; }
+  if (i === c.wps.length - 1) { c.wps.pop(); c.segs.pop(); render(); return; }   // end of an open route
+  c.wps.splice(i, 1); c.segs.splice(i - 1, 2, null);
+  busy++; hint('Пересчитываю…');
+  try { c.segs[i-1] = await routeSegment(c.wps[i-1], c.wps[i]); } finally { busy--; hideHint(); }
+  render();
+}
+routeLine.on('click', async e => {   // insert a waypoint where the user taps the route
+  const c = current; if (!c || drawing) return;
+  const p = [e.latlng.lat, e.latlng.lng];
+  let best = 0, bestD = Infinity;
+  c.segs.forEach((s, k) => { for (let t = 1; t < s.coords.length; t++) { const d = segDist(p, s.coords[t-1], s.coords[t]); if (d < bestD) { bestD = d; best = k; } } });
+  c.wps.splice(best + 1, 0, p); c.segs.splice(best, 1, null, null);
+  busy++; hint('Пересчитываю…');
+  try { [c.segs[best], c.segs[best+1]] = await Promise.all([routeSegment(c.wps[best], p), routeSegment(p, c.wps[best+2])]); }
+  finally { busy--; hideHint(); }
+  render();
+});
 
 // ---------- drawing ----------
 function setDrawing(on) {
@@ -899,92 +1030,38 @@ function setDrawing(on) {
   el.draw.classList.toggle('on', on);
   el.draw.textContent = on ? '✋ Готово' : '✏️ Нарисовать';
   el.map.classList.toggle('drawing', on);
-  if (on) { map.dragging.disable(); map.touchZoom.disable(); map.doubleClickZoom.disable();
-            hint('Обведи маршрут одним движением пальца'); }
+  if (on) { map.dragging.disable(); map.touchZoom.disable(); map.doubleClickZoom.disable(); hint('Обведи маршрут одним движением пальца'); }
   else    { map.dragging.enable(); map.touchZoom.enable(); map.doubleClickZoom.enable(); hideHint(); }
 }
-
-function evLatLng(e) {
-  const r = el.map.getBoundingClientRect();
-  return map.containerPointToLatLng([e.clientX - r.left, e.clientY - r.top]);
-}
+function evLatLng(e) { const r = el.map.getBoundingClientRect(); return map.containerPointToLatLng([e.clientX - r.left, e.clientY - r.top]); }
 
 el.map.addEventListener('pointerdown', e => {
   if (!drawing) return;
   e.preventDefault(); pointerDown = true; raw = [];
   try { el.map.setPointerCapture(e.pointerId); } catch {}
-  setCurrent(null); routeLine.setLatLngs([]);
+  current = null; render();
   const ll = evLatLng(e); raw.push([ll.lat, ll.lng]); drawnLine.setLatLngs(raw);
-  showStats(0, 'рисую…');
+  el.km.textContent = '0.00 км'; el.sub.textContent = 'рисую…';
 }, { passive:false });
-
 el.map.addEventListener('pointermove', e => {
   if (!drawing || !pointerDown) return;
   e.preventDefault();
   const ll = evLatLng(e), p = [ll.lat, ll.lng];
-  if (!raw.length || hav(raw[raw.length-1], p) > 5) {
-    raw.push(p); drawnLine.setLatLngs(raw);
-    showStats(lengthM(raw) / 1000, 'рисую…');
-  }
+  if (!raw.length || hav(raw[raw.length-1], p) > 5) { raw.push(p); drawnLine.setLatLngs(raw); el.km.textContent = (lengthM(raw)/1000).toFixed(2) + ' км'; }
 }, { passive:false });
-
 function finishStroke() {
   if (!pointerDown) return;
   pointerDown = false; setDrawing(false);
   if (raw.length < 3 || lengthM(raw) < 100) { hint('Слишком короткая линия — нарисуй ещё раз', 2500); drawnLine.setLatLngs([]); return; }
-  buildRoute(raw.slice());
+  buildFromDrawing(raw.slice());
 }
 el.map.addEventListener('pointerup', finishStroke);
 el.map.addEventListener('pointercancel', finishStroke);
-
 el.draw.addEventListener('click', () => setDrawing(!drawing));
-
-// ---------- routing ----------
-async function snapToPaths(pts) {
-  const wps = sampleWaypoints(pts, MAX_WAYPOINTS);
-  const coordStr = wps.map(p => p[1].toFixed(6) + ',' + p[0].toFixed(6)).join(';');
-  const url = ROUTER + coordStr + '?overview=full&geometries=geojson&steps=false';
-  const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 15000);
-  try {
-    const r = await fetch(url, { signal: ctrl.signal });
-    const j = await r.json();
-    if (j.code !== 'Ok' || !j.routes || !j.routes.length) throw new Error(j.message || j.code || 'routing failed');
-    return j.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
-  } finally { clearTimeout(t); }
-}
-
-async function fetchElevation(pts) {
-  const n = Math.min(100, pts.length), idx = [];
-  for (let i = 0; i < n; i++) idx.push(Math.round(i * (pts.length - 1) / Math.max(1, n - 1)));
-  const lat = idx.map(i => pts[i][0].toFixed(5)).join(','), lon = idx.map(i => pts[i][1].toFixed(5)).join(',');
-  const r = await fetch(`${ELEV}?latitude=${lat}&longitude=${lon}`);
-  const j = await r.json();
-  if (!Array.isArray(j.elevation)) throw new Error('no elevation');
-  // spread sampled elevations over all points (nearest sample)
-  const full = pts.map((_, i) => j.elevation[Math.round(i * (n - 1) / Math.max(1, pts.length - 1))]);
-  return { sampled: j.elevation, full };
-}
-
-async function buildRoute(pts) {
-  if (el.loop.checked && hav(pts[0], pts[pts.length-1]) > 20) pts.push(pts[0]);
-  let coords = pts, snapped = false;
-  if (el.snap.checked) {
-    hint('Привязываю к дорожкам…');
-    try { coords = removeSpurs(await snapToPaths(pts)); snapped = true; hideHint(); }
-    catch (err) { hint('Не удалось привязать к дорожкам — считаю по линии', 3500); }
-  }
-  drawnLine.setLatLngs(snapped ? pts : []);
-  const c = { coords, km: lengthM(coords) / 1000, ascent: null, elev: null, snapped };
-  setCurrent(c);
-  try { const e = await fetchElevation(coords); c.elev = e.full; c.ascent = ascentM(e.sampled); if (current === c) setCurrent(c); }
-  catch {}
-}
 
 // ---------- locate ----------
 function locate(highAccuracy) {
-  if (!window.isSecureContext) {
-    return hint('Геолокация работает только по https — открой через GitHub Pages, а не из файла', 6000);
-  }
+  if (!window.isSecureContext) return hint('Геолокация работает только по https', 5000);
   if (!navigator.geolocation) return hint('Этот браузер не даёт геолокацию — открой в Chrome', 5000);
   hint('Ищу тебя…');
   navigator.geolocation.getCurrentPosition(p => {
@@ -993,26 +1070,38 @@ function locate(highAccuracy) {
     if (!meDot) meDot = L.circleMarker(ll, { radius:8, color:'#fff', weight:3, fillColor:'#3b82f6', fillOpacity:1 }).addTo(map);
     else meDot.setLatLng(ll);
   }, err => {
-    if (err.code === 1) hint('Доступ запрещён: значок замка у адреса → Разрешения → Местоположение → Разрешить', 7000);
-    else if (err.code === 3 && highAccuracy) locate(false);            // retry with network location
+    if (err.code === 1) hint('Доступ запрещён: значок замка у адреса → Разрешения → Местоположение', 7000);
+    else if (err.code === 3 && highAccuracy) locate(false);
     else hint('Не удалось определить место: включи геолокацию в шторке Android', 6000);
   }, { enableHighAccuracy: highAccuracy, timeout: highAccuracy ? 10000 : 15000, maximumAge: 60000 });
 }
 el.locate.addEventListener('click', () => locate(true));
 
 // ---------- save / list ----------
+const r6 = p => [+p[0].toFixed(6), +p[1].toFixed(6), p[2] == null ? null : +(+p[2]).toFixed(1)];
 el.save.addEventListener('click', () => {
   if (!current) return;
-  const def = 'Круг ' + current.km.toFixed(1) + ' км';
+  const st = stats(current), def = current.name || ('Круг ' + st.km.toFixed(1) + ' км');
   const name = prompt('Название маршрута', def);
   if (name === null) return;
-  const all = loadAll();
-  all.unshift({ id: Date.now(), name: name.trim() || def, km: current.km, ascent: current.ascent,
-                snapped: current.snapped, coords: current.coords.map(p => [+p[0].toFixed(6), +p[1].toFixed(6)]),
-                elev: current.elev, created: new Date().toISOString() });
+  current.name = name.trim() || def;
+  const all = loadAll().filter(x => x.id !== current.id);
+  current.id = current.id || Date.now();
+  all.unshift({ id: current.id, v: 2, name: current.name, km: st.km, ascent: st.ascent, loop: current.loop,
+                wps: current.wps.map(p => [+p[0].toFixed(6), +p[1].toFixed(6)]),
+                segs: current.segs.map(s => ({ coords: s.coords.map(r6), len: Math.round(s.len), big: s.big, steps: s.steps, src: s.src })),
+                created: new Date().toISOString() });
   hint(saveAll(all) ? 'Сохранено' : 'Не удалось сохранить', 2000);
 });
-
+function openSaved(r) {
+  drawnLine.setLatLngs([]);
+  if (r.v === 2) current = { id: r.id, name: r.name, loop: r.loop, wps: r.wps, segs: r.segs };
+  else { // v1: a single polyline, editable points not available — rebuild from its corners
+    current = { id: r.id, name: r.name, loop: false, wps: [r.coords[0], r.coords[r.coords.length-1]],
+                segs: [{ coords: r.coords.map(p => [p[0], p[1], null]), len: r.km * 1000, big: null, steps: null, src: 'saved' }], ascent: r.ascent };
+  }
+  render(); map.fitBounds(L.latLngBounds(allCoords(current).map(p => [p[0], p[1]])), { padding:[40,40] });
+}
 function renderList() {
   const all = loadAll();
   if (!all.length) { el.listBox.innerHTML = '<div class="empty">Пока пусто. Нарисуй и сохрани первый круг.</div>'; return; }
@@ -1023,9 +1112,7 @@ function renderList() {
     d.innerHTML = `<div class="t"><b></b><span class="sub">${r.km.toFixed(2)} км${r.ascent!=null?' · ↑ '+r.ascent+' м':''} · ${date}</span></div>`;
     d.querySelector('b').textContent = r.name;
     const open = document.createElement('button'); open.textContent = 'Открыть';
-    open.onclick = () => { closeSheet(); drawnLine.setLatLngs([]);
-      setCurrent({ coords:r.coords, km:r.km, ascent:r.ascent, elev:r.elev, snapped:r.snapped, name:r.name });
-      map.fitBounds(L.latLngBounds(r.coords), { padding:[40,40] }); };
+    open.onclick = () => { closeSheet(); openSaved(r); };
     const del = document.createElement('button'); del.textContent = '🗑';
     del.onclick = () => { if (confirm('Удалить «' + r.name + '»?')) { saveAll(loadAll().filter(x => x.id !== r.id)); renderList(); } };
     d.append(open, del); el.listBox.append(d);
@@ -1038,21 +1125,20 @@ el.sheet.addEventListener('click', e => { if (e.target === el.sheet) closeSheet(
 // ---------- share GPX ----------
 el.share.addEventListener('click', async () => {
   if (!current) return;
-  const name = current.name || ('RunLoop ' + current.km.toFixed(1) + ' km');
-  const gpx = toGPX(name, current.coords, current.elev);
-  // ASCII-only file name: some apps/browsers drop non-Latin names
-  const fname = 'RunLoop_' + current.km.toFixed(1) + 'km_' + new Date().toISOString().slice(0, 10) + '.gpx';
-  const file = new File([gpx], fname, { type: 'application/gpx+xml' });
-  try {
-    if (navigator.canShare && navigator.canShare({ files:[file] })) { await navigator.share({ files:[file], title:name }); return; }
-  } catch (e) { if (e && e.name === 'AbortError') return; }
+  const st = stats(current);
+  const name = current.name || ('RunLoop ' + st.km.toFixed(1) + ' km');
+  const fname = 'RunLoop_' + st.km.toFixed(1) + 'km_' + new Date().toISOString().slice(0, 10) + '.gpx';
+  const file = new File([toGPX(name, st.coords)], fname, { type: 'application/gpx+xml' });
+  try { if (navigator.canShare && navigator.canShare({ files:[file] })) { await navigator.share({ files:[file], title:name }); return; } }
+  catch (e) { if (e && e.name === 'AbortError') return; }
   const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = fname;
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   hint('GPX скачан — открой его через Suunto app', 3500);
 });
 
 // test hooks
-window.RunLoop = { hav, lengthM, sampleWaypoints, removeSpurs, ascentM, toGPX, map, getCurrent: () => current };
+window.RunLoop = { hav, lengthM, rdp, keyPoints, ascentM, toGPX, map, stats, routeSegment,
+  getCurrent: () => current, buildFromDrawing, isBusy: () => busy > 0 };
 })();
 </script>
 </body>
