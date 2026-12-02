@@ -912,8 +912,22 @@ function stats(c) {
   return { coords, km, ascent, big, steps, lines };
 }
 
+// remove out-and-back spurs where a waypoint snapped to a dead end: the end of one segment
+// retraces the start of the next one; cut both and move the waypoint to the junction
+function trimSpurs(c) {
+  const trimPair = (i, j) => {
+    const a = c.segs[i], b = c.segs[j]; if (!a || !b || a.src === 'line' || b.src === 'line') return;
+    let n = 0;
+    while (a.coords.length > 2 && b.coords.length > 2 && hav(a.coords[a.coords.length-2], b.coords[1]) < 6) { a.coords.pop(); b.coords.shift(); n++; }
+    if (n) { a.len = lengthM(a.coords); b.len = lengthM(b.coords); const p = b.coords[0]; c.wps[j] = [p[0], p[1]]; if (c.loop && j === 0) c.wps[c.wps.length-1] = [p[0], p[1]]; }
+  };
+  for (let i = 1; i < c.segs.length; i++) trimPair(i - 1, i);
+  if (c.loop && c.segs.length > 1) trimPair(c.segs.length - 1, 0);
+}
+
 function render() {
   const c = current;
+  if (c) trimSpurs(c);
   wpLayer.clearLayers(); bigLayer.clearLayers();
   el.save.disabled = el.share.disabled = !c;
   if (!c) { routeLine.setLatLngs([]); return; }
